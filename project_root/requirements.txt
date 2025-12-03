@@ -1,0 +1,10 @@
+torch
+transformers
+sentencepiece
+simalign
+tqdm
+sacrebleu
+scikit-learn
+numpy
+pandas
+spacy
