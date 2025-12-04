@@ -1,21 +1,13 @@
 import json
 from typing import List, Dict, Tuple, Optional
 
-from simalign import WordAligner
+from simalign import SentenceAligner
 from tqdm import tqdm
 
 
 class LexiconAligner:
     """
     Uses word alignments + lexicon to insert sense tags into Hindi sentences.
-    Lexicon format:
-      {
-        "फल": {
-          "sense_fruit": ["fruit"],
-          "sense_result": ["result"]
-        },
-        ...
-      }
     """
 
     def __init__(
@@ -23,11 +15,12 @@ class LexiconAligner:
         lexicon_path: str,
         alignment_model: str = "bert",
         token_type: str = "bpe",
-        matching_method: str = "itermax",
     ):
         self.lexicon = self._load_lexicon(lexicon_path)
-        self.aligner = WordAligner(
-            model=alignment_model, token_type=token_type, matching_methods=matching_method
+        # Do NOT pass matching_methods (avoid version-specific issues)
+        self.aligner = SentenceAligner(
+            model=alignment_model,
+            token_type=token_type,
         )
 
     @staticmethod
@@ -48,7 +41,7 @@ class LexiconAligner:
         if hi_norm not in self.lexicon:
             return None
 
-        senses = self.lexicon[hi_norm]  # dict: sense_name -> [en_lemmas]
+        senses = self.lexicon[hi_norm]  # sense_name -> [en_lemmas]
         aligned_norms = [self._normalize(t) for t in aligned_en_tokens]
 
         for sense_name, en_list in senses.items():
@@ -96,7 +89,16 @@ class LexiconAligner:
             hi_tokens = hi.split()
             en_tokens = en.split()
             aligns = self.aligner.get_word_aligns(hi_tokens, en_tokens)
-            itmax = aligns["itermax"]
+
+            # Prefer "itermax" if present, otherwise fallback to any method
+            if isinstance(aligns, dict):
+                if "itermax" in aligns:
+                    itmax = aligns["itermax"]
+                else:
+                    first_key = next(iter(aligns.keys()))
+                    itmax = aligns[first_key]
+            else:
+                itmax = aligns
 
             align_dict: Dict[int, List[int]] = {}
             for hi_idx, en_idx in itmax:

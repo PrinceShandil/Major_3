@@ -4,14 +4,14 @@ from collections import defaultdict, Counter
 from typing import Dict, List
 
 from tqdm import tqdm
-from simalign import WordAligner
+from simalign import SentenceAligner   # use SentenceAligner
 
 import spacy
 
 from config import paths
 
 # load spaCy English model once
-# make sure you ran: python -m spacy download en_core_web_sm
+# make sure to run: python -m spacy download en_core_web_sm
 nlp = spacy.load("en_core_web_sm", disable=["parser", "ner"])
 
 
@@ -41,18 +41,35 @@ def build_hi_to_en_counts(
     parallel_data: List[Dict[str, str]],
     alignment_model: str = "bert",
     token_type: str = "bpe",
-    matching_method: str = "itermax",
 ) -> Dict[str, Counter]:
-    aligner = WordAligner(
-        model=alignment_model, token_type=token_type, matching_methods=matching_method
+    """
+    Build Hindi→English lemma counts using word alignment on train data.
+    hi2en_counts[hi_token][en_lemma] = count
+    """
+    # ❗ Do NOT pass matching_methods → use defaults to avoid KeyError
+    aligner = SentenceAligner(
+        model=alignment_model,
+        token_type=token_type,
     )
+
     hi2en_counts: Dict[str, Counter] = defaultdict(Counter)
 
     for ex in tqdm(parallel_data, desc="Building hi→en counts (train only)"):
         hi_tokens = ex["hi"].split()
         en_tokens = ex["en"].split()
+
         aligns = aligner.get_word_aligns(hi_tokens, en_tokens)
-        itmax = aligns["itermax"]
+        # Prefer "itermax" if available, otherwise use any available method
+        if isinstance(aligns, dict):
+            if "itermax" in aligns:
+                itmax = aligns["itermax"]
+            else:
+                # take first method's alignments
+                first_key = next(iter(aligns.keys()))
+                itmax = aligns[first_key]
+        else:
+            # some old versions may return list directly
+            itmax = aligns
 
         for hi_idx, en_idx in itmax:
             if hi_idx < 0 or hi_idx >= len(hi_tokens):
@@ -76,6 +93,11 @@ def filter_homograph_candidates(
     min_total: int = 5,
     min_distinct: int = 2,
 ) -> Dict[str, Counter]:
+    """
+    Keep only Hindi words that:
+      - appear at least min_total times in alignments
+      - align to at least min_distinct different English lemmas
+    """
     result = {}
     for hi_tok, counter in hi2en_counts.items():
         total = sum(counter.values())
@@ -93,7 +115,7 @@ def build_lexicon_from_counts(
     min_count_per_sense: int = 3,
 ) -> Dict[str, Dict[str, List[str]]]:
     """
-    Build:
+    Build lexicon:
       {
         "फल": {
           "sense_fruit": ["fruit"],
@@ -141,7 +163,7 @@ def main():
     candidates = filter_homograph_candidates(hi2en_counts)
     print(f"Found {len(candidates)} candidate Hindi homograph words.")
 
-    lexicon = build_lexicon_from_counts(candidates)
+    lexicon = build_lexicon_from_counts(hi2en_counts=candidates)
 
     os.makedirs(os.path.dirname(paths.lexicon_path), exist_ok=True)
     with open(paths.lexicon_path, "w", encoding="utf-8") as f:

@@ -1,5 +1,5 @@
 import json
-from typing import Dict
+from typing import Dict, Tuple
 
 import torch
 from transformers import (
@@ -10,10 +10,11 @@ from transformers import (
 
 from config import paths, model_cfg
 from .wsd_classifier import WSDClassifier
-from .utils_sense import build_label_space_from_lexicon, load_special_sense_tokens_from_lexicon
+from .utils_sense import build_label_space_from_lexicon
 
 
 def load_lexicon() -> Dict:
+    """Load Hindi→sense lexicon."""
     with open(paths.lexicon_path, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -21,7 +22,7 @@ def load_lexicon() -> Dict:
 def inject_tag_after_homograph(hindi_text: str, sense_name: str, lexicon: Dict) -> str:
     """
     Insert <sense_name> right after the first homograph token found in the sentence.
-    Fallback: append at end if no known homograph token is found.
+    Fallback: append tag at the end if no homograph token is found.
     """
     tag = f"<{sense_name}>"
     tokens = hindi_text.split()
@@ -37,27 +38,44 @@ def inject_tag_after_homograph(hindi_text: str, sense_name: str, lexicon: Dict) 
 
 
 def load_models(device: str = "cuda"):
-    # load label space & classifier
-    label_names, label2id = build_label_space_from_lexicon()
+    """
+    Load:
+      - WSD Classifier (Hindi → sense)
+      - NMT model (tagged Hindi → English)
+      - Lexicon and label mappings
+    """
+    # 1) Label space from lexicon
+    label_names, label2id = build_label_space_from_lexicon(paths.lexicon_path)
     id2label = {v: k for k, v in label2id.items()}
 
+    # 2) Load classifier tokenizer & model
     clf_tokenizer = AutoTokenizer.from_pretrained(model_cfg.clf_model_name)
     clf_model = WSDClassifier(
         model_cfg.clf_model_name,
         num_labels=len(label_names),
+        id2label=id2label,
+        label2id=label2id,
     ).to(device)
-    # load classifier checkpoint manually (choose whichever epoch you want)
-    clf_ckpt = "checkpoints/wsd_epoch1.pt"
-    state = torch.load(clf_ckpt, map_location=device)
+
+    # Load classifier checkpoint
+    clf_ckpt_path = "checkpoints/wsd_epoch1.pt"  # adjust epoch if needed
+    state = torch.load(clf_ckpt_path, map_location=device)
     clf_model.load_state_dict(state["model_state_dict"])
     clf_model.eval()
 
-    # load NMT model
-    nmt_ckpt = "checkpoints/nmt_epoch1"
-    nmt_tokenizer = MBartTokenizerFast.from_pretrained(nmt_ckpt)
-    nmt_model = MBartForConditionalGeneration.from_pretrained(nmt_ckpt).to(device)
+    # 3) Load NMT model + tokenizer (from fine-tuned checkpoint or base model)
+    # Here we assume you want to use nmt_epoch1
+    nmt_ckpt_dir = "checkpoints/nmt_epoch1"  # adjust epoch if needed
+    nmt_tokenizer = MBartTokenizerFast.from_pretrained(nmt_ckpt_dir)
+
+    # ✅ IMPORTANT: set language codes for mBART-50
+    nmt_tokenizer.src_lang = "hi_IN"   # Hindi
+    nmt_tokenizer.tgt_lang = "en_XX"   # English
+
+    nmt_model = MBartForConditionalGeneration.from_pretrained(nmt_ckpt_dir).to(device)
     nmt_model.eval()
 
+    # 4) Load lexicon
     lexicon = load_lexicon()
 
     return clf_model, clf_tokenizer, id2label, nmt_model, nmt_tokenizer, lexicon
@@ -72,9 +90,18 @@ def translate_with_disambiguation(
     nmt_tokenizer,
     lexicon,
     device: str = "cuda",
-):
-    # 1) WSD Step
-    inputs = clf_tokenizer(
+) -> Tuple[str, str, str]:
+    """
+    End-to-end:
+      1. WSD classifier predicts sense for the homograph.
+      2. Insert <sense_* > tag in Hindi sentence.
+      3. NMT translates tagged Hindi into English.
+
+    Returns:
+      (translation, predicted_sense_name, tagged_hindi)
+    """
+    # 1) WSD Step: predict sense
+    clf_inputs = clf_tokenizer(
         hindi_text,
         return_tensors="pt",
         truncation=True,
@@ -83,16 +110,16 @@ def translate_with_disambiguation(
     ).to(device)
 
     with torch.no_grad():
-        outputs = clf_model(**inputs)
+        outputs = clf_model(**clf_inputs)
         logits = outputs["logits"]
         probs = torch.softmax(logits, dim=-1)
         pred_id = probs.argmax(dim=-1).item()
         predicted_sense_name = id2label[pred_id]
 
-    # 2) Tag injection at homograph position
+    # 2) Tag injection (after homograph)
     tagged_hi = inject_tag_after_homograph(hindi_text, predicted_sense_name, lexicon)
 
-    # 3) NMT Translation
+    # 3) NMT translation
     nmt_inputs = nmt_tokenizer(
         tagged_hi,
         return_tensors="pt",
@@ -117,6 +144,8 @@ def translate_with_disambiguation(
 
 def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Using device for inference: {device}")
+
     (
         clf_model,
         clf_tokenizer,
@@ -125,6 +154,8 @@ def main():
         nmt_tokenizer,
         lexicon,
     ) = load_models(device=device)
+
+    print("Models loaded. You can now type Hindi sentences (with homographs).")
 
     while True:
         hindi_text = input("\nEnter a Hindi sentence (or 'quit'): ").strip()
@@ -141,9 +172,10 @@ def main():
             lexicon,
             device=device,
         )
-        print(f"Tagged Hindi: {tagged_hi}")
+
+        print(f"\nTagged Hindi:   {tagged_hi}")
         print(f"Predicted sense: {sense_name}")
-        print(f"Translation: {translation}")
+        print(f"Translation:     {translation}")
 
 
 if __name__ == "__main__":
